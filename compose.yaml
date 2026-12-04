@@ -1,0 +1,36 @@
+name: graphviz-render
+
+services:
+  graphviz:
+    image: edgaras0x4e/graphviz-render:v0.1.0
+    build:
+      context: .
+      target: runtime
+    environment:
+      REQUEST_LIMIT: 1048576
+      TIME_LIMIT: 10
+      OUTPUT_LIMIT: 5242880
+      MESSAGE_LIMIT: 10000
+      HEADER_LIMIT: 2048
+      PROCESS_LIMIT: 4
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    memswap_limit: 512m
+    pids_limit: 64
+    cpus: 1
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8000/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
