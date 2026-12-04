@@ -39,7 +39,9 @@ COPY --link --from=graphviz /opt/graphviz /opt/graphviz
 RUN echo /opt/graphviz/lib > /etc/ld.so.conf.d/graphviz.conf \
     && ldconfig \
     && /opt/graphviz/bin/dot -c \
-    && useradd --system --no-create-home --shell /usr/sbin/nologin graphviz
+    && useradd --system --no-create-home --shell /usr/sbin/nologin graphviz \
+    && mkdir /renders \
+    && chown graphviz /renders
 
 RUN --mount=type=cache,target=/root/.cache/pip \
     --mount=type=bind,source=requirements.txt,target=/tmp/requirements.txt \

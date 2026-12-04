@@ -2,7 +2,7 @@ name: graphviz-render
 
 services:
   graphviz:
-    image: edgaras0x4e/graphviz-render:v0.1.0
+    image: edgaras0x4e/graphviz-render:v0.1.1
     build:
       context: .
       target: runtime
@@ -13,10 +13,14 @@ services:
       MESSAGE_LIMIT: 10000
       HEADER_LIMIT: 2048
       PROCESS_LIMIT: 4
+      KEEP_LIMIT: 0
+      KEEP_TIME: 86400
     init: true
     read_only: true
     tmpfs:
       - /tmp
+    volumes:
+      - renders:/renders
     cap_drop:
       - ALL
     security_opt:
@@ -34,3 +38,6 @@ services:
     ports:
       - "8000:8000"
     restart: unless-stopped
+
+volumes:
+  renders:

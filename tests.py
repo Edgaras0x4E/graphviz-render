@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
@@ -39,6 +40,7 @@ PAUSE = 'import time; time.sleep(0.2)'
 KEY = 'test-key'
 SETTINGS = (
     'API_KEY', 'REQUEST_LIMIT', 'TIME_LIMIT', 'OUTPUT_LIMIT', 'MESSAGE_LIMIT', 'HEADER_LIMIT', 'PROCESS_LIMIT',
+    'KEEP_TIME', 'KEEP_LIMIT',
 )
 
 
@@ -304,6 +306,132 @@ class RenderTests(unittest.TestCase):
         with patch.object(server, 'COMMAND', 'false'):
             answer = render(dot=SAMPLE)
         self.assertEqual(answer, (422, {'error': 'graphviz', 'message': ''}))
+
+
+class KeepTests(unittest.TestCase):
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = str(Path(folder.name, 'renders'))
+        os.mkdir(self.folder)
+
+    @contextmanager
+    def keeping(self, **values):
+        with configured(**{'KEEP_LIMIT': '1000000', **values}), patch.object(server, 'KEEP_DIR', self.folder):
+            yield
+
+    def kept_names(self):
+        return sorted(path.name for path in Path(self.folder).iterdir())
+
+    def kept_image(self, age=0):
+        status, answer = render(dot=SAMPLE, keep=True)
+        name = f'{answer.get("id")}.png'
+        self.assertEqual((status, name in self.kept_names()), (200, True))
+        moment = time.time() - age
+        os.utime(Path(self.folder, name), (moment, moment))
+        return answer['id']
+
+    def test_a_render_with_keep_returns_200_with_an_id_and_get_renders_returns_200_with_the_same_file_its_media_type_and_the_sandbox_policy_only_for_svg(self):
+        policy = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+        cases = (('png', 'image/png', None), ('svg', 'image/svg+xml', policy))
+        with self.keeping():
+            for output_format, media_type, expected_policy in cases:
+                with self.subTest(format=output_format):
+                    status, answer = render(dot=SAMPLE, format=output_format, keep=True)
+                    response = send('GET', f'/renders/{answer.get("id")}')
+                    self.assertEqual(
+                        (status, response.status_code, response.headers.get('content-type'),
+                         response.headers.get('content-security-policy'), response.content),
+                        (200, 200, media_type, expected_policy, output(answer)),
+                    )
+
+    def test_a_raw_request_with_keep_returns_the_id_of_the_kept_image_in_x_render_id(self):
+        with self.keeping():
+            response = send(body=json.dumps({'dot': SAMPLE, 'raw': True, 'keep': True}).encode())
+            kept = send('GET', f'/renders/{response.headers.get("x-render-id")}')
+        self.assertEqual((kept.status_code, kept.content), (200, response.content))
+
+    def test_with_keep_limit_0_or_without_keep_a_render_returns_200_with_no_id_in_the_body_or_in_x_render_id_and_writes_no_file(self):
+        cases = (('KEEP_LIMIT 0', {'KEEP_LIMIT': '0'}, {'keep': True}), ('keep not given', {}, {}))
+        for case, values, extra in cases:
+            with self.subTest(case=case), self.keeping(**values):
+                status, answer = render(dot=SAMPLE, **extra)
+                raw = send(body=json.dumps({'dot': SAMPLE, 'raw': True, **extra}).encode())
+                self.assertEqual(
+                    (status, 'id' in answer, raw.status_code, raw.headers.get('x-render-id'), self.kept_names()),
+                    (200, False, 200, None, []),
+                )
+
+    def test_get_renders_returns_404_for_an_unknown_id_and_for_an_expired_image_whose_file_it_deletes(self):
+        with self.keeping(KEEP_TIME='60'):
+            image_id = self.kept_image(age=120)
+            for case, value in (('unknown', 'A' * 43), ('expired', image_id)):
+                with self.subTest(case=case):
+                    self.assertEqual(call('GET', f'/renders/{value}'), (404, {'error': 'not_found'}))
+        self.assertEqual(self.kept_names(), [])
+
+    def test_an_id_that_names_a_file_outside_the_directory_gives_no_image(self):
+        Path(self.folder).parent.joinpath('outside.png').write_bytes(PNG_SIGNATURE)
+        with self.keeping():
+            self.assertEqual(server.kept('../outside'), None)
+
+    def test_a_new_image_that_does_not_fit_in_keep_limit_deletes_the_oldest_kept_image_and_keeps_the_newer_one_and_the_new_image(self):
+        size = len(output(render(dot=SAMPLE)[1]))
+        with self.keeping(KEEP_LIMIT=str(size * 2)):
+            ids = [self.kept_image(age) for age in (30, 20, 0)]
+        self.assertEqual(self.kept_names(), sorted([f'{ids[1]}.png', f'{ids[2]}.png']))
+
+    def test_a_new_image_deletes_an_expired_kept_image_so_only_the_new_image_remains(self):
+        with self.keeping(KEEP_TIME='60'):
+            self.kept_image(age=120)
+            new = self.kept_image()
+        self.assertEqual(self.kept_names(), [f'{new}.png'])
+
+    def test_a_new_image_that_does_not_fit_in_keep_limit_does_not_delete_a_file_that_is_not_a_kept_image(self):
+        size = len(output(render(dot=SAMPLE)[1]))
+        other = Path(self.folder, 'notes.txt')
+        other.write_bytes(b'notes')
+        os.utime(other, (0, 0))
+        with self.keeping(KEEP_LIMIT=str(size)):
+            self.kept_image(age=30)
+            self.kept_image()
+        self.assertEqual(other.is_file(), True)
+
+    def test_an_image_larger_than_keep_limit_deletes_no_kept_image(self):
+        size = len(output(render(dot=SAMPLE)[1]))
+        with self.keeping():
+            first = self.kept_image()
+        with self.keeping(KEEP_LIMIT=str(size - 1)):
+            render(dot=SAMPLE, keep=True)
+        self.assertEqual(self.kept_names(), [f'{first}.png'])
+
+    def test_when_the_directory_is_missing_a_render_returns_200_with_no_id_and_logs_that_the_image_was_not_kept(self):
+        missing = self.folder + '-missing'
+        with self.keeping(), patch.object(server, 'KEEP_DIR', missing), self.assertLogs('uvicorn.error', 'WARNING') as logged:
+            status, answer = render(dot=SAMPLE, keep=True)
+        self.assertEqual(
+            (status, 'id' in answer, [record.msg for record in logged.records]),
+            (200, False, ['The image was not kept: %s']),
+        )
+
+    def test_with_an_api_key_set_get_renders_returns_401_without_the_key_and_the_image_with_it(self):
+        with self.keeping(API_KEY=KEY):
+            answer = call(body=json.dumps({'dot': SAMPLE, 'keep': True}).encode(), headers={'X-API-Key': KEY})[1]
+            refused = call('GET', f'/renders/{answer.get("id")}')
+            given = send('GET', f'/renders/{answer.get("id")}', headers={'X-API-Key': KEY})
+        self.assertEqual((refused, given.status_code, given.content), ((401, {'error': 'unauthorized'}), 200, output(answer)))
+
+
+class VolumeTests(unittest.TestCase):
+
+    def test_a_kept_image_is_written_to_renders_in_the_container_with_the_content_of_the_answer(self):
+        with configured(KEEP_LIMIT='1000000'):
+            answer = render(dot=SAMPLE, keep=True)[1]
+        path = Path('/renders', f'{answer.get("id")}.png')
+        if path.is_file():
+            self.addCleanup(path.unlink)
+        self.assertEqual(path.read_bytes() if path.is_file() else None, output(answer))
 
 
 if __name__ == '__main__':

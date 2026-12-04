@@ -12,13 +12,15 @@ docker compose up -d --build
 
 | Environment variable | Default value | Description |
 |---|---|---|
-| `API_KEY` | Empty | When `API_KEY` has a value, `POST /render` accepts only requests that have this value in the header `X-API-Key`. |
+| `API_KEY` | Empty | When `API_KEY` has a value, `POST /render` and `GET /renders/{id}` accept only requests that have this value in the header `X-API-Key`. |
 | `REQUEST_LIMIT` | `1048576` | The maximum length of a request body, in bytes. |
 | `TIME_LIMIT` | `10` | The maximum time to make one image, in seconds. |
 | `OUTPUT_LIMIT` | `5242880` | The maximum length of one image file, in bytes. |
 | `MESSAGE_LIMIT` | `10000` | The maximum length of the Graphviz warnings and error messages in a response, in bytes. |
 | `HEADER_LIMIT` | `2048` | The maximum length of the `X-Graphviz-Warnings` header, in bytes. |
 | `PROCESS_LIMIT` | `4` | The maximum number of `dot` processes at the same time. Other requests wait. |
+| `KEEP_LIMIT` | `0` | The maximum total length of the kept images, in bytes. When `KEEP_LIMIT` is `0`, the server keeps no images. Before the server keeps a new image, it deletes the expired images and then the oldest images until the new image fits. The server does not keep an image that is larger than `KEEP_LIMIT`. |
+| `KEEP_TIME` | `86400` | The time that the server keeps an image, in seconds. |
 
 ## API
 
@@ -34,6 +36,7 @@ The request body is a JSON object with these fields:
 | `engine` | string | No | `dot`, `circo`, `fdp`, `neato`, `nop`, `nop1`, `nop2`, `osage`, `patchwork`, `sfdp`, `twopi`. The default value is `dot`. |
 | `format` | string | No | `png`, `svg`. The default value is `png`. |
 | `raw` | boolean | No | `true`, `false`. The default value is `false`. |
+| `keep` | boolean | No | `true`, `false`. The default value is `false`. When `keep` is `true` and `KEEP_LIMIT` is more than `0`, the server keeps the image in the directory `/renders`. |
 
 When `raw` is `false`, the response is a JSON object:
 
@@ -41,10 +44,12 @@ When `raw` is `false`, the response is a JSON object:
 |---|---|
 | `output` | The PNG or SVG file as base64 text. |
 | `warnings` | The Graphviz warnings. When there are no warnings, the value is an empty string. |
+| `id` | The id of the kept image. The response has this field only when the server kept the image. |
 
 When `raw` is `true`, the response is the PNG or SVG file.
 The Graphviz warnings are in the `X-Graphviz-Warnings` header.
 The text of this header uses percent-encoding.
+When the server kept the image, its id is in the `X-Render-Id` header.
 
 Error responses:
 
@@ -57,6 +62,19 @@ Error responses:
 | 422 | `{"error":"time","message":""}` | The time to make the image is more than `TIME_LIMIT`. The server stops the `dot` process. |
 | 422 | `{"error":"size","message":""}` | The image is larger than `OUTPUT_LIMIT`. The server stops the `dot` process. |
 | 422 | `{"error":"memory","message":""}` | A different process stops the `dot` process with the signal `SIGKILL`. In the container, the Linux kernel sends this signal at the memory limit. |
+
+### `GET /renders/{id}`
+
+When `API_KEY` has a value, the request must have the header `X-API-Key`.
+The response is the kept PNG or SVG file with the id `{id}`.
+An SVG response has the same `Content-Security-Policy` and `X-Content-Type-Options` headers as a raw SVG response of `POST /render`.
+
+Error responses:
+
+| Status | Body | Cause |
+|---|---|---|
+| 401 | `{"error":"unauthorized"}` | `API_KEY` has a value, and the `X-API-Key` header is missing or incorrect. |
+| 404 | `{"error":"not_found"}` | No kept image has this id, or the image is older than `KEEP_TIME`. The server deletes an expired image. |
 
 ### `GET /health`
 
@@ -125,6 +143,7 @@ graph.png: PNG image data, 83 x 155, 8-bit/color RGBA, non-interlaced
 - When external services send requests to the server, set `API_KEY`.
 - To stop internet access from the container, set `internal: true` on its Docker network.
 - Set a memory limit and a process limit for the container.
+- To keep images, mount a volume on `/renders` and set `KEEP_LIMIT`. The root file system of the container can stay read-only.
 
 Example:
 
@@ -136,14 +155,21 @@ services:
       - default
       - graphviz
   graphviz:
-    image: edgaras0x4e/graphviz-render:v0.1.0
+    image: edgaras0x4e/graphviz-render:v0.1.1
     environment:
       API_KEY: example-key
+      KEEP_LIMIT: 104857600
+    volumes:
+      - renders:/renders
+    read_only: true
     mem_limit: 512m
     memswap_limit: 512m
     pids_limit: 64
     networks:
       - graphviz
+
+volumes:
+  renders:
 
 networks:
   graphviz:

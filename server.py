@@ -1,10 +1,14 @@
 import asyncio
 import base64
+import logging
 import os
+import re
 import secrets
 import signal
+import time
 from asyncio.subprocess import PIPE
 from http import HTTPStatus
+from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import quote
 
@@ -16,6 +20,7 @@ from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException
 
 COMMAND = '/opt/graphviz/bin/dot'
+KEEP_DIR = '/renders'
 CHUNK = 65536
 ENVIRONMENT = {'PATH': '/usr/bin', 'SERVER_NAME': 'graphviz-render'}
 MEDIA_TYPES = {'png': 'image/png', 'svg': 'image/svg+xml'}
@@ -31,7 +36,11 @@ OUTPUT_LIMIT = int(os.environ.get('OUTPUT_LIMIT', 5 * 1024 * 1024))
 MESSAGE_LIMIT = int(os.environ.get('MESSAGE_LIMIT', 10_000))
 HEADER_LIMIT = int(os.environ.get('HEADER_LIMIT', 2048))
 PROCESS_LIMIT = int(os.environ.get('PROCESS_LIMIT', 4))
+KEEP_TIME = float(os.environ.get('KEEP_TIME', 86400))
+KEEP_LIMIT = int(os.environ.get('KEEP_LIMIT', 0))
+IMAGE_ID = re.compile(r'[A-Za-z0-9_-]{43}')
 PROCESSES = asyncio.Semaphore(PROCESS_LIMIT)
+KEEPING = asyncio.Lock()
 
 Engine = Literal['circo', 'dot', 'fdp', 'neato', 'nop', 'nop1', 'nop2', 'osage', 'patchwork', 'sfdp', 'twopi']
 Format = Literal['png', 'svg']
@@ -50,11 +59,13 @@ class RenderRequest(BaseModel):
     engine: Annotated[Engine, Field(description='The Graphviz layout engine.')] = 'dot'
     format: Annotated[Format, Field(description='The output format.')] = 'png'
     raw: Annotated[bool, Field(description='true returns the image file as the response body.')] = False
+    keep: Annotated[bool, Field(description='true keeps the image and returns its id, when KEEP_LIMIT is more than 0.')] = False
 
 
 class Rendering(BaseModel):
     output: Annotated[str, Field(description='The PNG or SVG file, base64-encoded.')]
     warnings: Annotated[str, Field(description='What Graphviz wrote to standard error, or an empty string.')]
+    id: Annotated[str | None, Field(description='The id of the kept image, when keep is true and the image was kept.')] = None
 
 
 class Refusal(BaseModel):
@@ -119,6 +130,51 @@ async def render(source, engine, output_format):
     return output, text
 
 
+def kept_files():
+    files = []
+    for path in Path(KEEP_DIR).iterdir():
+        if path.suffix[1:] in MEDIA_TYPES and IMAGE_ID.fullmatch(path.stem):
+            status = path.stat()
+            files.append((status.st_mtime, status.st_size, path))
+    return sorted(files)
+
+
+def keep(output, output_format):
+    if len(output) > KEEP_LIMIT:
+        return None
+    try:
+        files = kept_files()
+        total = sum(size for _modified, size, _path in files)
+        now = time.time()
+        for modified, size, path in files:
+            if modified + KEEP_TIME > now and total + len(output) <= KEEP_LIMIT:
+                break
+            path.unlink(missing_ok=True)
+            total -= size
+        image_id = secrets.token_urlsafe(32)
+        Path(KEEP_DIR, f'{image_id}.{output_format}').write_bytes(output)
+    except OSError as error:
+        logging.getLogger('uvicorn.error').warning('The image was not kept: %s', error)
+        return None
+    return image_id
+
+
+def kept(image_id):
+    if not IMAGE_ID.fullmatch(image_id):
+        return None
+    for output_format in MEDIA_TYPES:
+        path = Path(KEEP_DIR, f'{image_id}.{output_format}')
+        try:
+            modified = path.stat().st_mtime
+        except FileNotFoundError:
+            continue
+        if modified + KEEP_TIME <= time.time():
+            path.unlink(missing_ok=True)
+            return None
+        return output_format, path.read_bytes()
+    return None
+
+
 def header_value(text):
     value = ''
     for character in text:
@@ -127,6 +183,14 @@ def header_value(text):
             break
         value += part
     return value.rstrip(' ')
+
+
+def image_response(output, output_format, warnings=''):
+    headers = dict(SVG_HEADERS) if output_format == 'svg' else {}
+    value = header_value(warnings)
+    if value:
+        headers['X-Graphviz-Warnings'] = value
+    return Response(output, media_type=MEDIA_TYPES[output_format], headers=headers)
 
 
 def refusal(code, message=''):
@@ -165,7 +229,7 @@ async def health() -> dict[str, str]:
 
 
 @app.post(
-    '/render', response_model=Rendering, dependencies=[Depends(authorize)],
+    '/render', response_model=Rendering, response_model_exclude_none=True, dependencies=[Depends(authorize)],
     responses={
         200: {'content': {'image/png': {}, 'image/svg+xml': {}}}, 400: {'model': Refusal}, 422: {'model': Refusal},
     },
@@ -173,10 +237,24 @@ async def health() -> dict[str, str]:
 async def post_render(body: RenderRequest):
     async with PROCESSES:
         output, warnings = await render(body.dot, body.engine, body.format)
+    image_id = None
+    if body.keep:
+        async with KEEPING:
+            image_id = await asyncio.to_thread(keep, output, body.format)
     if body.raw:
-        headers = dict(SVG_HEADERS) if body.format == 'svg' else {}
-        value = header_value(warnings)
-        if value:
-            headers['X-Graphviz-Warnings'] = value
-        return Response(output, media_type=MEDIA_TYPES[body.format], headers=headers)
-    return Rendering(output=base64.b64encode(output).decode('ascii'), warnings=warnings)
+        response = image_response(output, body.format, warnings)
+        if image_id:
+            response.headers['X-Render-Id'] = image_id
+        return response
+    return Rendering(output=base64.b64encode(output).decode('ascii'), warnings=warnings, id=image_id)
+
+
+@app.get(
+    '/renders/{image_id}', response_class=Response, dependencies=[Depends(authorize)],
+    responses={200: {'content': {'image/png': {}, 'image/svg+xml': {}}}, 404: {'description': 'No kept image has this id.'}},
+)
+def get_render(image_id: str):
+    image = kept(image_id)
+    if image is None:
+        raise HTTPException(404)
+    return image_response(image[1], image[0])
